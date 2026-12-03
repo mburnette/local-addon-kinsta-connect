@@ -32,6 +32,7 @@ Object.getOwnPropertyNames(dom.window)
 const { IPC } = require('../lib/constants');
 
 let mainState;
+let linkedSites = {};
 let compareResult;
 const ipcCalls = [];
 const listeners = {};
@@ -47,6 +48,7 @@ const stubs = {
 		ipcAsync: async (channel, ...args) => {
 			ipcCalls.push([channel, ...args]);
 			if (channel === IPC.GET_STATE) return mainState;
+			if (channel === IPC.LINKED_SITES) return linkedSites;
 			if (channel === IPC.LIST_SITES) {
 				return [
 					{ kinstaSiteId: 's2', siteName: 'Blog', envId: 'env-blog', envName: 'Live', isLive: true, isBlocked: true, domain: 'blog.example.com', altDomains: [] },
@@ -102,8 +104,16 @@ const tab = (root, text) => [...root.querySelectorAll('button[role="tab"]')].fin
 function toolsPanel() {
 	const items = registered.filters.siteInfoToolsItem[0]([], { routeChildrenProps: { site, siteStatus: 'running' } });
 	assert.equal(items.length, 1);
-	assert.equal(items[0].menuItem, 'Kinsta');
 	return items[0].render();
+}
+
+/** Broadcasts a state change, as main does after linking/unlinking, and lets the marks catch up. */
+async function stateChanged(newLinked) {
+	linkedSites = newLinked;
+	await act(async () => {
+		(listeners[IPC.STATE_CHANGED] || []).forEach((fn) => fn({}, null));
+		await new Promise((r) => setTimeout(r, 20));
+	});
 }
 
 test.after(() => dom.window.close());
@@ -372,4 +382,56 @@ test('a development copy shows the update but no Update button, and the footer c
 	await click(button(root, 'Check for updates'));
 	assert.ok(ipcCalls.some(([channel]) => channel === IPC.CHECK_UPDATE));
 	assert.match(root.textContent, /You have the latest version\./);
+});
+
+test('tools tab entry shows a check only while the site is linked', async () => {
+	await stateChanged({});
+	const items = registered.filters.siteInfoToolsItem[0]([], { routeChildrenProps: { site, siteStatus: 'running' } });
+	const root = await mount(items[0].menuItem);
+	assert.equal(root.textContent, 'Kinsta');
+	assert.ok(!root.querySelector('.KNConnect_LinkedCheck'));
+	await stateChanged({ site1: 'shop.example.com' });
+	assert.ok(root.querySelector('.KNConnect_LinkedCheck'), 'check appears once linked');
+	await stateChanged({});
+	assert.ok(!root.querySelector('.KNConnect_LinkedCheck'), 'check goes away on unlink');
+});
+
+test('sites list gets a logo mark that shares one strip with other ConnectLocal add-ons', async () => {
+	const sidebar = document.createElement('nav');
+	sidebar.innerHTML = ['site1', 'site2'].map((id) => `<a class="TID_SiteListSite" data-site-id="${id}">`
+		+ `<span class="icon"></span><span class="TID_SiteListSite_Span_SiteName">${id}</span><time>Oct 27</time></a>`).join('');
+	document.body.appendChild(sidebar);
+	const row = (id) => sidebar.querySelector(`[data-site-id="${id}"]`);
+	const hosts = (id) => [...row(id).querySelectorAll('[data-connectlocal-host]')].map((m) => m.getAttribute('data-connectlocal-host'));
+	try {
+		// Another add-on (Bluehost) already marked site1; ours must join its strip in alphabetical order.
+		const strip = document.createElement('span');
+		strip.setAttribute('data-connectlocal-marks', '');
+		const bluehost = document.createElement('span');
+		bluehost.setAttribute('data-connectlocal-host', 'bluehost');
+		strip.appendChild(bluehost);
+		row('site1').insertBefore(strip, row('site1').querySelector('time'));
+
+		await stateChanged({ site1: 'shop.example.com', site2: null });
+		assert.deepEqual(hosts('site1'), ['bluehost', 'kinsta']);
+		assert.deepEqual(hosts('site2'), ['kinsta']);
+		assert.equal(row('site1').querySelectorAll('[data-connectlocal-marks]').length, 1, 'one strip per row');
+		const mark = row('site1').querySelector('[data-connectlocal-host="kinsta"]');
+		assert.equal(mark.title, 'Linked to Kinsta (shop.example.com)');
+		assert.match(mark.style.backgroundImage, /data:image\/svg\+xml/);
+		// Strip sits right after the site name, before Local's own extras.
+		assert.equal(row('site2').querySelector('.TID_SiteListSite_Span_SiteName').nextSibling.hasAttribute('data-connectlocal-marks'), true);
+
+		// Rows Local renders later are picked up by the observer.
+		sidebar.insertAdjacentHTML('beforeend', '<a class="TID_SiteListSite" data-site-id="site3"><span class="TID_SiteListSite_Span_SiteName">site3</span></a>');
+		await stateChanged({ site1: 'shop.example.com', site2: null, site3: null });
+		assert.deepEqual(hosts('site3'), ['kinsta']);
+
+		// Unlinking removes only our mark; an emptied strip goes too.
+		await stateChanged({});
+		assert.deepEqual(hosts('site1'), ['bluehost']);
+		assert.equal(row('site2').querySelector('[data-connectlocal-marks]'), null);
+	} finally {
+		sidebar.remove();
+	}
 });
